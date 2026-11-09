@@ -5,23 +5,21 @@ The human only says what they want ("make 20 ABCD, rejects to waste, it's
 urgent, done within 30 minutes"). This module turns that into a Goal, or into
 a control command ("status", "pause", "robot_03 is fixed").
 
-An LLM (local Ollama by default) is used when reachable, and a deterministic
-rule-based parser always runs as well: it fills in anything the LLM missed and
-is the full fallback when no LLM is available. Every location is validated
-against the fleet's known locations, so a hallucinated place can never reach
-a robot.
+The LLM reasoner (llm.py) reads the request first: it understands free
+wording, answers questions about the plant, and asks back when something is
+missing. A deterministic rule parser always runs too: it fills anything the
+LLM left out and is the full fallback when no LLM is reachable. Every
+location is validated against the fleet's known locations, so a
+hallucinated place can never reach a robot.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import re
-import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import config
 from .models import Goal
 
 logger = logging.getLogger("goal_parser")
@@ -37,7 +35,7 @@ def _norm(loc: str) -> str:
 
 
 class GoalParser:
-    def __init__(self, locations: List[str], defaults: Dict[str, str], use_llm: Optional[bool] = None):
+    def __init__(self, locations: List[str], defaults: Dict[str, str], reasoner=None):
         self.locations = locations
         self.defaults = {
             "source": "manufacturing_1",
@@ -46,23 +44,31 @@ class GoalParser:
             "fail_dest": "waste_area",
             **defaults,
         }
-        self.use_llm = (config.LLM_BACKEND == "ollama") if use_llm is None else use_llm
+        self.reasoner = reasoner
 
     # ------------------------------------------------------------------ API
-    def parse(self, text: str, now: float) -> Tuple[str, Any]:
-        """Returns ("goal", Goal) | ("command", dict) | ("unclear", question)."""
+    def parse(self, text: str, now: float, context: str = "") -> Tuple[str, Any]:
+        """Returns ("goal", Goal) | ("command", dict) | ("answer", text) |
+        ("unclear", question)."""
         text = text.strip()
         cmd = self._command(text)
-        if cmd:
+        if cmd:  # short exact commands never need the LLM
             return "command", cmd
 
         fields = self._rules(text, now)
-        if self.use_llm:
-            llm = self._llm(text)
-            if llm:
-                for k, v in llm.items():
-                    if v is not None and k not in fields.get("_explicit", set()):
-                        fields[k] = v
+        explicit = fields.pop("_explicit")
+        llm = None
+        if self.reasoner is not None:
+            llm = self.reasoner.understand(text, self.locations, self.defaults, context)
+        if llm:
+            kind = llm.get("kind")
+            if kind == "question" and llm.get("reply"):
+                return "answer", llm["reply"]
+            if kind == "unclear" and not fields.get("product"):
+                return "unclear", llm.get("reply") or "Could you tell me more?"
+            if kind == "command" and llm.get("command"):
+                return "command", self._llm_command(llm)
+            fields.update(self._clean_llm_goal(llm, now, keep=explicit))
 
         if not fields.get("product"):
             return "unclear", "Which product should I work on? For example: 'make 10 ABCD'."
@@ -81,6 +87,35 @@ class GoalParser:
             created_at=now,
         )
         return "goal", goal
+
+    def _clean_llm_goal(self, llm: Dict[str, Any], now: float, keep: set) -> Dict[str, Any]:
+        """Validated LLM fields. Where the rule parser found an explicit
+        value, the two agree in practice; when they differ the LLM's reading
+        of the whole sentence wins, except for exact numbers the rules saw."""
+        out: Dict[str, Any] = {}
+        if isinstance(llm.get("product"), str) and llm["product"].strip():
+            out["product"] = llm["product"].strip()
+        for k in ("source", "quality_check", "success_dest", "fail_dest"):
+            if llm.get(k) in self.locations:
+                out[k] = llm[k]
+        q = llm.get("quantity")
+        if isinstance(q, int) and 1 <= q <= 100000 and "quantity" not in keep:
+            out["quantity"] = q
+        if llm.get("priority") in (1, 2, 3):
+            out["priority"] = llm["priority"]
+        dm = llm.get("deadline_minutes")
+        if isinstance(dm, (int, float)) and dm > 0 and "deadline" not in keep:
+            out["deadline"] = now + dm * 60
+        return out
+
+    @staticmethod
+    def _llm_command(llm: Dict[str, Any]) -> Dict[str, Any]:
+        c, target = llm["command"], llm.get("target")
+        if c == "robot_ok":
+            return {"cmd": "robot_ok", "robot_id": (target or "").strip()}
+        if c in ("pause", "resume", "cancel"):
+            return {"cmd": c, "goal_id": None if target in (None, "", "all") else target}
+        return {"cmd": "status"}
 
     # ------------------------------------------------------------- commands
     def _command(self, text: str) -> Optional[Dict[str, Any]]:
@@ -179,39 +214,3 @@ class GoalParser:
             out["deadline"] = now + n * mult
             out["_explicit"].add("deadline")
         return out
-
-    # ------------------------------------------------------------------ LLM
-    def _llm(self, text: str) -> Optional[Dict[str, Any]]:
-        system = (
-            "You convert a factory manager's request into JSON. Locations MUST be one of "
-            f"{json.dumps(self.locations)} or null. Keys: product (string), quantity (integer, "
-            "good units wanted, default 1), source, quality_check, success_dest, fail_dest "
-            "(locations or null), priority (1 normal, 2 high, 3 urgent). Output JSON only."
-        )
-        url = f"http://{config.OLLAMA_HOST}:{config.OLLAMA_PORT}/api/generate"
-        body = json.dumps(
-            {"model": config.OLLAMA_MODEL, "prompt": text, "system": system, "stream": False, "format": "json"}
-        ).encode()
-        try:
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=config.LLM_TIMEOUT_S) as resp:
-                raw = json.loads(resp.read().decode()).get("response", "{}")
-            data = json.loads(raw)
-        except Exception as e:  # unreachable, slow, or bad JSON: rules take over
-            logger.info("LLM unavailable, using rule parser only (%s)", e)
-            return None
-        clean: Dict[str, Any] = {}
-        if isinstance(data.get("product"), str) and data["product"].strip():
-            clean["product"] = data["product"].strip()
-        for k in ("source", "quality_check", "success_dest", "fail_dest"):
-            if data.get(k) in self.locations:
-                clean[k] = data[k]
-        try:
-            q = int(data.get("quantity"))
-            if 1 <= q <= 100000:
-                clean["quantity"] = q
-        except (TypeError, ValueError):
-            pass
-        if data.get("priority") in (1, 2, 3):
-            clean["priority"] = data["priority"]
-        return clean

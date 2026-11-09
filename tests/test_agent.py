@@ -19,7 +19,7 @@ def perfect_sim(seed=0, profiles=None, **kw):
 
 # ------------------------------------------------------------- understanding
 class TestGoalParser:
-    p = GoalParser(FLEET["locations"], FLEET["defaults"], use_llm=False)
+    p = GoalParser(FLEET["locations"], FLEET["defaults"])
 
     def test_full_need(self):
         kind, g = self.p.parse(
@@ -199,3 +199,103 @@ def test_conveyor_learns_to_recalibrate_drifting_camera():
             elif rng.random() < 0.3:
                 drifting = True  # drift keeps coming back
     assert sup.learner.best("ng0|inv3|flat", sup.learner.actions) == "RECALIBRATE_CAMERA"
+
+
+# ------------------------------------------------------------- LLM reasoning
+class StubReasoner:
+    """Stands in for Claude / Ollama in tests."""
+    last_backend = "stub"
+
+    def __init__(self, action=None, understand=None, delay=0.0):
+        self.action, self._understand, self.delay = action, understand, delay
+        self.decisions = []
+
+    def understand(self, text, locations, defaults, context):
+        return self._understand
+
+    def decide(self, situation, allowed, help_text, advice):
+        import time
+        time.sleep(self.delay)
+        self.decisions.append((situation, list(allowed), advice))
+        if callable(self.action):
+            return self.action(allowed)
+        return {"action": self.action, "reason": "stub", "message_to_human": None} if self.action else None
+
+
+def flaky_pick_sim(**kw):
+    profiles = dict(PERFECT)
+    for r in ("robot_01", "robot_02", "robot_03", "robot_04"):
+        profiles[r] = {"fail": {"pick": 0.5}, "speed": 1.0, "hang": 0.0}
+    return perfect_sim(seed=11, profiles=profiles, **kw)
+
+
+def test_llm_decides_recovery_and_rl_learns_from_it():
+    reasoner = StubReasoner(action=lambda allowed: {
+        "action": "WAIT_RETRY" if "WAIT_RETRY" in allowed else allowed[0], "reason": "llm says wait",
+        "message_to_human": None})
+    sim = flaky_pick_sim()
+    agent = sim.make_agent(reasoner=reasoner)
+    agent.handle_prompt("make 4 ABCD")
+    sim.run(until=20000)
+    recs = [d for d in agent.decisions if d["kind"] == "recovery"]
+    assert recs and all(d["decided_by"] == "llm:stub" for d in recs)
+    situation, allowed, advice = reasoner.decisions[0]
+    assert "pick" in situation and "expected value" in advice  # RL advice was given
+    learned = agent.recovery.learner.n
+    assert any(n.get("WAIT_RETRY") for n in learned.values())  # RL learned from the LLM's choice
+    assert next(iter(agent.goals.values())).status == "done"
+
+
+def test_invalid_or_missing_llm_answer_falls_back_to_rl():
+    sim = flaky_pick_sim()
+    agent = sim.make_agent(reasoner=StubReasoner(action=None))
+    agent.handle_prompt("make 3 ABCD")
+    sim.run(until=20000)
+    recs = [d for d in agent.decisions if d["kind"] == "recovery"]
+    assert recs and all(d["decided_by"] == "rl" for d in recs)
+    assert next(iter(agent.goals.values())).status == "done"
+
+
+def test_llm_understands_question_and_hallucinated_location_is_ignored():
+    sim = perfect_sim()
+    q = sim.make_agent(reasoner=StubReasoner(understand={"kind": "question", "reply": "All good."}))
+    assert q.handle_prompt("how is the line doing?") == "All good."
+    llm_goal = {"kind": "goal", "product": "ABCD", "quantity": 3, "source": "mars_base",
+                "quality_check": None, "success_dest": None, "fail_dest": None, "priority": 2,
+                "deadline_minutes": None, "command": None, "target": None, "reply": "ok"}
+    agent = perfect_sim().make_agent(reasoner=StubReasoner(understand=llm_goal))
+    agent.handle_prompt("three ABCD soonish please")
+    g = next(iter(agent.goals.values()))
+    assert (g.quantity, g.priority, g.source) == (3, 2, "manufacturing_1")
+
+
+def test_slow_llm_times_out_to_rl_and_late_answer_is_ignored():
+    import threading
+    from central_agent.brain import CentralAgent
+    from central_agent.world import Fleet
+    from central_agent.models import Incident
+
+    now = [0.0]
+    published = []
+    gate = threading.Event()
+
+    class Blocking(StubReasoner):
+        def decide(self, *a):
+            gate.wait(5)
+            return {"action": "ESCALATE", "reason": "late", "message_to_human": None}
+
+    agent = CentralAgent(Fleet.from_dict(FLEET), publish=lambda t, p: published.append((t, p)),
+                         clock=lambda: now[0], reasoner=Blocking(), llm_async=True)
+    agent.handle_prompt("make 1 ABCD")
+    job = next(iter(agent.jobs.values()))
+    step = job.steps[job.order[0]]
+    agent.inflight.clear()
+    agent._incident(Incident("step_failed", job.job_id, step.step_id, step.robot_id, "", 0), job, step, 0)
+    assert step.state == "deciding"
+    now[0] = 1000.0
+    agent.tick()  # deadline passed -> RL decides
+    rec = [d for d in agent.decisions if d["kind"] == "recovery"]
+    assert rec and rec[-1]["decided_by"] == "rl"
+    gate.set()
+    agent._pool.shutdown(wait=True)
+    assert job.state == "active"  # the late ESCALATE was ignored

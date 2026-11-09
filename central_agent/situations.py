@@ -27,7 +27,7 @@ MAX_ATTEMPTS, and a carrier that already holds the product is never swapped.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .learning import QLearner, RobotSkillModel
 from .models import Incident, Job, Step
@@ -51,6 +51,15 @@ RECOVERY_PRIORS = {
     "QUARANTINE_REASSIGN": 2.0,
     "ROUTE_TO_FAIL": 0.0,
     "ESCALATE": -6.0,
+}
+
+ACTION_HELP = {
+    "RETRY_SAME": "send the same step to the same robot again",
+    "WAIT_RETRY": "wait a little (10 s x attempts), then retry; good for transient problems",
+    "REASSIGN": "give the step to a different robot (new carrier starts again from the source)",
+    "QUARANTINE_REASSIGN": "take this robot out of service for 5 minutes and give the step to another robot",
+    "ROUTE_TO_FAIL": "skip inspection and send the unit to the reject destination",
+    "ESCALATE": "stop this unit, mark the robot as needing a person, and alert the human",
 }
 
 MAX_ATTEMPTS = 6
@@ -128,28 +137,47 @@ class RecoveryPolicy:
             "carrying" if job.picked else "empty",
         ])
 
-    def decide(self, incident: Incident, fleet: Fleet, job: Job, step: Step, now: float,
-               explore: bool = True):
-        """Returns (action, state, reason)."""
+    def propose(self, incident: Incident, fleet: Fleet, job: Job, step: Step,
+                explore: bool = True) -> Dict:
+        """Describe the situation and the RL policy's own choice. Also
+        penalises the previous recovery for this step, since it failed."""
         allowed = self.allowed(fleet, job, step)
         state = self.encode(incident, fleet, job, step)
-
         prev = self.pending.get(step.step_id)
         if prev:
-            # the last recovery for this step did not work
             self.learner.update(prev.state, prev.action, STEP_PENALTY - prev.extra_cost, state, allowed)
-
-        if step.attempts >= MAX_ATTEMPTS:
+        forced = step.attempts >= MAX_ATTEMPTS
+        if forced:
             action, reason = "ESCALATE", f"safety rail: {step.attempts} attempts"
         else:
             action, reason = self.learner.select(state, allowed, explore=explore)
+        return {"state": state, "allowed": allowed, "rl_action": action, "rl_reason": reason,
+                "forced": forced}
 
+    def advice(self, state: str, allowed: List[str], step: Step) -> str:
+        """What experience says, in words, for the LLM."""
+        lines = []
+        for a in sorted(allowed, key=lambda x: -self.learner.value(state, x)):
+            n = self.learner.visits(state, a)
+            lines.append(f"- {a}: expected value {self.learner.value(state, a):.1f} "
+                         + (f"from {n} past cases" if n else "(no experience yet; prior only)"))
+        if step.robot_id:
+            p = self.skills.success_mean(step.robot_id, step.action)
+            ev = self.skills.evidence(step.robot_id, step.action)
+            lines.append(f"- {step.robot_id} succeeds at {step.action} {p:.0%} of the time "
+                         f"(evidence weight {ev:.0f}); typical duration "
+                         f"{self.skills.expected_duration(step.robot_id, step.action):.0f}s")
+        return "\n".join(lines)
+
+    def commit(self, step_id: str, state: str, action: str, now: float):
+        """Record the action finally taken (by the LLM or the RL) so the
+        outcome can be learned from either way."""
+        prev = self.pending.get(step_id)
         first = prev.first_incident_at if prev else now
         cost = QUARANTINE_COST if action == "QUARANTINE_REASSIGN" else 0.0
-        self.pending[step.step_id] = PendingRecovery(state, action, first, cost)
+        self.pending[step_id] = PendingRecovery(state, action, first, cost)
         if action in ("ESCALATE", "ROUTE_TO_FAIL"):
-            self.resolve(step.step_id, now, ESCALATE_REWARD if action == "ESCALATE" else ROUTE_REWARD)
-        return action, state, reason
+            self.resolve(step_id, now, ESCALATE_REWARD if action == "ESCALATE" else ROUTE_REWARD)
 
     def resolve(self, step_id: str, now: float, reward: Optional[float] = None):
         """The incident chain for this step is over. Without an explicit
