@@ -83,11 +83,11 @@ class Simulator:
 
     # ------------------------------------------------------------- wiring
     def make_agent(self, kb: Optional[KnowledgeBase] = None, explore: bool = True,
-                   exploration_cap: Optional[float] = None) -> CentralAgent:
+                   exploration_cap: Optional[float] = None, reasoner=None) -> CentralAgent:
         self.agent = CentralAgent(
             Fleet.from_dict(self.fleet_data), publish=self._on_publish, clock=lambda: self.t,
             kb=kb, rng=random.Random(self.rng.random()), explore=explore,
-            exploration_cap=exploration_cap, use_llm=False,
+            exploration_cap=exploration_cap, reasoner=reasoner,
         )
         return self.agent
 

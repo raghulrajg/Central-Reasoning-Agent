@@ -2,14 +2,19 @@
 CentralAgent: the single place where decisions are made.
 
 The human states a need. From then on the agent:
-  1. understands it            (goal_parser)
+  1. understands it            (LLM reasoner + rule parser)
   2. plans it                  (planner: goal -> stream of jobs, priority/deadline order)
   3. assigns robots            (RobotSkillModel: learned reliability + speed)
   4. executes and monitors     (dispatch over MQTT, learned per-robot timeouts)
-  5. handles situations        (RecoveryPolicy: Q-learned recovery from failures)
-  6. supervises the conveyor   (ConveyorSupervisor: Q-learned line control)
+  5. handles situations        (LLM decides, advised by the Q-learned RecoveryPolicy)
+  6. supervises the conveyor   (LLM decides, advised by the Q-learned ConveyorSupervisor)
   7. keeps the human informed  (reports, and alerts only when it needs them)
   8. learns from every outcome (KnowledgeBase, persisted across restarts)
+
+The LLM is the main reasoner for needs and problems; the RL modules give it
+evidence from past outcomes, keep learning from whatever was decided, and
+take over instantly when no LLM answers in time. Robot selection and
+timeouts stay with the learned skill model, because they must be instant.
 
 The class is transport-agnostic: it is given a publish(topic, payload)
 function and a clock() function, so the exact same code runs against the
@@ -20,17 +25,21 @@ from __future__ import annotations
 
 import logging
 import random
+import itertools
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import config
-from .conveyor import ConveyorSupervisor
+from .conveyor import ACTION_HELP as CONVEYOR_HELP
+from .conveyor import CONVEYOR_ACTIONS, ConveyorSupervisor
 from .goal_parser import GoalParser
 from .knowledge import KnowledgeBase
 from .learning import RobotSkillModel
 from .models import PRIORITY_NAMES, Goal, Incident, Job, Step
 from .planner import build_job, estimate_finish, goal_order, needs_more_units
+from .situations import ACTION_HELP as RECOVERY_HELP
 from .situations import QUARANTINE_S, RecoveryPolicy
 from .world import Fleet
 
@@ -53,7 +62,8 @@ class CentralAgent:
         rng: Optional[random.Random] = None,
         explore: bool = True,
         exploration_cap: Optional[float] = None,
-        use_llm: Optional[bool] = None,
+        reasoner=None,
+        llm_async: bool = False,
     ):
         self.fleet = fleet
         self.publish = publish
@@ -69,7 +79,13 @@ class CentralAgent:
             learner.exploration_cap = exploration_cap
         self._load()
 
-        self.parser = GoalParser(fleet.locations, fleet.defaults, use_llm=use_llm)
+        self.reasoner = reasoner
+        self.parser = GoalParser(fleet.locations, fleet.defaults, reasoner=reasoner)
+        # In production LLM calls run on worker threads so robots never wait;
+        # in the simulator they run inline for determinism.
+        self._pool = ThreadPoolExecutor(max_workers=4) if (reasoner and llm_async) else None
+        self._deciding: Dict[Any, Dict[str, Any]] = {}
+        self._tokens = itertools.count()
         self.goals: Dict[str, Goal] = {}
         self.jobs: Dict[str, Job] = {}
         self.inflight: Dict[str, Tuple[str, str]] = {}  # subtask_id -> (job_id, step_id)
@@ -85,15 +101,18 @@ class CentralAgent:
     # ================================================================ human
     def handle_prompt(self, text: str) -> str:
         """Entry point for anything the human says. Returns the reply text
-        (also published on the report topic)."""
+        (also published on the report topic). The LLM call happens without
+        holding the agent lock, so robots keep being served meanwhile."""
         with self._lock:
             now = self.clock()
-            kind, value = self.parser.parse(text, now)
+            context = self.context_text()
+        kind, value = self.parser.parse(text, now, context)
+        with self._lock:
             if kind == "goal":
                 reply = self.submit_goal(value)
             elif kind == "command":
                 reply = self._command(value)
-            else:
+            else:  # "answer" or "unclear"
                 reply = value
             self._report("reply", {"text": reply, "prompt": text})
             return reply
@@ -165,15 +184,87 @@ class CentralAgent:
 
     def on_conveyor_result(self, payload: Dict[str, Any]):
         with self._lock:
-            decision = self.conveyor.on_result(payload, explore=self.explore)
-            if not decision:
+            obs = self.conveyor.observe(payload, explore=self.explore)
+            if not obs:
                 return
-            self.publish(config.CONVEYOR_COMMAND_TOPIC, decision)
-            self._decide("conveyor", f"{decision['command']} (NG {decision['ng_rate']:.0%}, "
-                         f"invalid {decision['invalid_rate']:.0%}): {decision['reason']}")
-            if decision["command"] == "pause_and_alert":
-                self._alert(f"I paused the conveyor: NG rate {decision['ng_rate']:.0%}, invalid reads "
-                            f"{decision['invalid_rate']:.0%}. Please check the line and camera.")
+            situation = (f"Conveyor camera, last {self.conveyor.WINDOW} parts: NG rate {obs['ng_rate']:.0%}, "
+                         f"invalid reads {obs['invalid_rate']:.0%}, NG trend {obs['trend']}. "
+                         f"Lifetime: {self.conveyor.total_ng}/{self.conveyor.total} NG.")
+            self._ask(("conveyor",), situation, CONVEYOR_ACTIONS, CONVEYOR_HELP,
+                      self.conveyor.advice(obs["state"]), obs["rl_action"], obs["rl_reason"],
+                      lambda a, r, m, src: self._apply_conveyor(obs, a, r, m, src))
+
+    def _apply_conveyor(self, obs, action: str, reason: str, msg: Optional[str], source: str):
+        self.conveyor.commit(obs, action)
+        decision = {"command": action.lower(), "ng_rate": round(obs["ng_rate"], 3),
+                    "invalid_rate": round(obs["invalid_rate"], 3), "decided_by": source, "reason": reason}
+        self.publish(config.CONVEYOR_COMMAND_TOPIC, decision)
+        self._decide("conveyor", f"{decision['command']} (NG {obs['ng_rate']:.0%}, invalid "
+                     f"{obs['invalid_rate']:.0%}) by {source}: {reason}", decided_by=source)
+        if action == "PAUSE_AND_ALERT" or msg:
+            self._alert(msg or f"I paused the conveyor: NG rate {obs['ng_rate']:.0%}, invalid reads "
+                        f"{obs['invalid_rate']:.0%}. Please check the line and camera.")
+
+    # ================================================== asking the LLM brain
+    def _ask(self, key, situation: str, allowed, help_text: Dict[str, str], advice: str,
+             rl_action: str, rl_reason: str, apply):
+        """Let the LLM decide, advised by RL. Falls back to the RL choice if
+        there is no LLM, it fails, answers invalidly, or takes too long."""
+        if self.reasoner is None:
+            apply(rl_action, rl_reason, None, "rl")
+            return
+        token = next(self._tokens)
+        fallback = lambda why: apply(rl_action, f"{rl_reason} ({why})", None, "rl")  # noqa: E731
+        self._deciding[key] = {"token": token, "fallback": fallback,
+                               "deadline": self.clock() + config.LLM_DECISION_TIMEOUT_S * 2 + 5}
+
+        def finish(result):
+            entry = self._deciding.get(key)
+            if not entry or entry["token"] != token:
+                return  # already handled by the timeout fallback
+            del self._deciding[key]
+            if result:
+                apply(result["action"], result.get("reason", ""), result.get("message_to_human"),
+                      f"llm:{self.reasoner.last_backend}")
+            else:
+                fallback("LLM unavailable")
+            now = self.clock()
+            self._release_jobs(now)
+            self._dispatch_ready(now)
+
+        def call():
+            try:
+                return self.reasoner.decide(situation, list(allowed), help_text, advice)
+            except Exception:
+                logger.exception("LLM decision failed")
+                return None
+
+        if self._pool is None:
+            finish(call())
+        else:
+            def worker():
+                result = call()
+                with self._lock:
+                    finish(result)
+            self._pool.submit(worker)
+
+    def _expire_decisions(self, now: float):
+        for key, entry in list(self._deciding.items()):
+            if now > entry["deadline"]:
+                del self._deciding[key]
+                entry["fallback"]("LLM too slow")
+
+    def context_text(self) -> str:
+        """Live state for the LLM."""
+        lines = [self.status_text()]
+        rel = self.robot_knowledge()
+        if rel:
+            lines.append("Learned reliability: " + "; ".join(
+                f"{r}: " + ", ".join(f"{c} {p:.0%}" for c, p in caps.items()) for r, caps in rel.items()))
+        recent = list(self.decisions)[-6:]
+        if recent:
+            lines.append("Recent decisions: " + " | ".join(d["reason"][:120] for d in recent))
+        return "\n".join(lines)
 
     def tick(self):
         """Call periodically. Detects timeouts, returns robots from
@@ -183,6 +274,7 @@ class CentralAgent:
             for rid in self.fleet.tick(now):
                 self._decide("robot_unquarantined", f"{rid} cooldown over, back in service", robot=rid)
             self._check_timeouts(now)
+            self._expire_decisions(now)
             self._release_jobs(now)
             self._dispatch_ready(now)
             self._check_deadlines(now)
@@ -328,11 +420,42 @@ class CentralAgent:
         if step.group == "inspector":
             self.fleet.release(step.robot_id)
 
-        action, state, reason = self.recovery.decide(inc, self.fleet, job, step, now, explore=self.explore)
+        prop = self.recovery.propose(inc, self.fleet, job, step, explore=self.explore)
+        if prop["forced"]:
+            self._apply_recovery(job, step, inc, prop, prop["rl_action"], prop["rl_reason"], None, "rule")
+            return
+        step.state = "deciding"
+        goal = self.goals[job.goal_id]
+        situation = (
+            f"{inc.kind.replace('_', ' ')}: '{step.action}' at {step.zone} on robot {step.robot_id} "
+            f"({inc.detail or 'no detail'}), attempt {step.attempts}. Job {job.job_id} for goal "
+            f"{goal.goal_id} ({goal.passed}/{goal.quantity} {goal.product} done, priority {goal.priority}"
+            + (f", {int(goal.deadline - now)}s to deadline" if goal.deadline else "") + "). "
+            + ("The product is ON the carrier robot, so the carrier cannot be swapped. " if job.picked else
+               "The product has not been picked yet. ")
+            + f"\nFleet: {self.fleet.snapshot()}"
+        )
+        self._ask(("step", step.step_id), situation, prop["allowed"], RECOVERY_HELP,
+                  self.recovery.advice(prop["state"], prop["allowed"], step),
+                  prop["rl_action"], prop["rl_reason"],
+                  lambda a, r, m, src: self._apply_recovery(job, step, inc, prop, a, r, m, src))
+
+    def _apply_recovery(self, job: Job, step: Step, inc: Incident, prop: Dict[str, Any], action: str,
+                        reason: str, msg: Optional[str], source: str):
+        if job.state != "active":
+            return
+        now = self.clock()
+        step.state = "failed"  # was "deciding"; the action below sets what comes next
+        state = prop["state"]
+        self.recovery.commit(step.step_id, state, action, now)
+        note = "" if source == "rl" or action == prop["rl_action"] else f" (RL suggested {prop['rl_action']})"
         self._decide("recovery", f"{inc.kind} on {step.action}@{step.zone} by {step.robot_id} "
-                     f"(attempt {step.attempts}) -> {action}: {reason}",
-                     job=job.job_id, robot=step.robot_id, state=state, action=action)
-        self.kb.record(now, "incident", {"state": state, "action": action, "robot": step.robot_id})
+                     f"(attempt {step.attempts}) -> {action} by {source}{note}: {reason}",
+                     job=job.job_id, robot=step.robot_id, state=state, action=action, decided_by=source)
+        self.kb.record(now, "incident", {"state": state, "action": action, "robot": step.robot_id,
+                                         "decided_by": source, "rl_action": prop["rl_action"]})
+        if msg and action != "ESCALATE":
+            self._alert(msg)
         failed_robot = step.robot_id
 
         if action == "RETRY_SAME":
@@ -373,8 +496,9 @@ class CentralAgent:
                 self.fleet.release(job.carrier_robot)
             self._finish_job(job, "aborted", now)
             self._alert(f"I need help: {step.action} at {step.zone} failed {step.attempts}x on {failed_robot} "
-                        f"for job {job.job_id} ({inc.detail or inc.kind}). I've stopped that unit and kept "
-                        f"everything else running. Reply '{failed_robot} fixed' when it is OK again.")
+                        f"for job {job.job_id} ({inc.detail or inc.kind}). {msg + ' ' if msg else ''}"
+                        f"I've stopped that unit and kept everything else running. "
+                        f"Reply '{failed_robot} fixed' when it is OK again.")
 
     def _check_deadlines(self, now: float):
         for goal in self.goals.values():

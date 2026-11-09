@@ -24,6 +24,7 @@ import time
 from . import config
 from .brain import CentralAgent
 from .knowledge import KnowledgeBase
+from .llm import LLMReasoner, backends_from_config
 from .world import Fleet
 
 logger = logging.getLogger("central_agent.service")
@@ -45,12 +46,17 @@ class Service:
     def __init__(self):
         self.client = _make_client()
         self.kb = KnowledgeBase(config.KNOWLEDGE_PATH)
+        backends = backends_from_config()
+        reasoner = LLMReasoner(backends) if backends else None
+        logger.info("LLM reasoner: %s", ", ".join(b.name for b in backends) or "none (RL + rules only)")
         self.agent = CentralAgent(
             Fleet.from_file(config.FLEET_PATH),
             publish=self._publish,
             clock=time.time,
             kb=self.kb,
             exploration_cap=config.EXPLORATION,
+            reasoner=reasoner,
+            llm_async=True,
         )
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
@@ -75,7 +81,8 @@ class Service:
                         text = obj["text"]
                 except ValueError:
                     pass
-                self.agent.handle_prompt(text)
+                # the LLM may take seconds: never block the MQTT network thread
+                threading.Thread(target=self.agent.handle_prompt, args=(text,), daemon=True).start()
                 return
             payload = json.loads(msg.payload.decode("utf-8"))
             if msg.topic == config.CONVEYOR_RESULT_TOPIC:

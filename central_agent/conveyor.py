@@ -23,6 +23,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from .learning import QLearner
 
 CONVEYOR_ACTIONS = ["CONTINUE", "SLOW_DOWN", "RECALIBRATE_CAMERA", "PAUSE_AND_ALERT"]
+ACTION_HELP = {
+    "CONTINUE": "keep the line running as it is",
+    "SLOW_DOWN": "run the belt slower for the next ~40 parts (fewer placement/handling defects)",
+    "RECALIBRATE_CAMERA": "pause ~20 s and recalibrate the camera (fixes drift and invalid reads)",
+    "PAUSE_AND_ALERT": "stop the line and ask a person to inspect it",
+}
 ACTION_COST = {"CONTINUE": 0.0, "SLOW_DOWN": 1.0, "RECALIBRATE_CAMERA": 1.5, "PAUSE_AND_ALERT": 4.0}
 
 
@@ -58,8 +64,9 @@ class ConveyorSupervisor:
                 trend = "down"
         return f"ng{_bucket(ng)}|inv{_bucket(inv)}|{trend}"
 
-    def on_result(self, payload: Dict[str, Any], explore: bool = True) -> Optional[Dict[str, Any]]:
-        """Feed one camera result. Returns a decision dict once per window."""
+    def observe(self, payload: Dict[str, Any], explore: bool = True) -> Optional[Dict[str, Any]]:
+        """Feed one camera result. Once per window, learns from the last
+        decision and returns an observation with the RL policy's proposal."""
         self.window.append(payload)
         self.total += 1
         if str(payload.get("result", "NG")).upper() != "OK":
@@ -73,19 +80,33 @@ class ConveyorSupervisor:
         self.window = []
         self.last_rates = (ng, invalid)
         s = self.state(ng, invalid)
-
         if self.pending:
             ps, pa = self.pending
             reward = -10.0 * ng - 10.0 * invalid - ACTION_COST[pa]
             self.learner.update(ps, pa, reward, s, CONVEYOR_ACTIONS)
-
-        action, reason = self.learner.select(s, CONVEYOR_ACTIONS, explore=explore)
-        self.pending = (s, action)
+            self.pending = None
+        trend = s.split("|")[-1]
         self.prev_ng = ng
-        return {
-            "command": action.lower(),
-            "ng_rate": round(ng, 3),
-            "invalid_rate": round(invalid, 3),
-            "state": s,
-            "reason": reason,
-        }
+        action, reason = self.learner.select(s, CONVEYOR_ACTIONS, explore=explore)
+        return {"state": s, "ng_rate": ng, "invalid_rate": invalid, "trend": trend,
+                "rl_action": action, "rl_reason": reason}
+
+    def advice(self, state: str) -> str:
+        return "\n".join(
+            f"- {a}: expected value {self.learner.value(state, a):.2f}"
+            + (f" from {self.learner.visits(state, a)} past windows" if self.learner.visits(state, a)
+               else " (no experience yet)")
+            for a in sorted(CONVEYOR_ACTIONS, key=lambda x: -self.learner.value(state, x)))
+
+    def commit(self, obs: Dict[str, Any], action: str):
+        self.pending = (obs["state"], action)
+
+    def on_result(self, payload: Dict[str, Any], explore: bool = True) -> Optional[Dict[str, Any]]:
+        """RL-only shortcut: observe and commit the RL proposal."""
+        obs = self.observe(payload, explore)
+        if obs is None:
+            return None
+        self.commit(obs, obs["rl_action"])
+        return {"command": obs["rl_action"].lower(), "ng_rate": round(obs["ng_rate"], 3),
+                "invalid_rate": round(obs["invalid_rate"], 3), "state": obs["state"],
+                "reason": obs["rl_reason"]}

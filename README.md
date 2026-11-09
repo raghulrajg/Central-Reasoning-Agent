@@ -3,8 +3,16 @@
 One agent that runs the cell. The human states a **need** ("make 20 ABCD,
 rejects to waste, urgent"). The agent plans the work, picks robots, runs and
 watches every step, handles failures and conveyor problems by itself, and
-learns from every outcome with reinforcement learning. It only contacts the
-human when it really needs them, and tells them exactly what to do.
+gets better from every outcome. It only contacts the human when it really
+needs them, and tells them exactly what to do.
+
+**An LLM is the brain; reinforcement learning is its experience.** RL alone
+only knows situations it was trained on, so it can't be trusted on its own
+in real time. Here the LLM (Claude Opus 5.5, with a local Ollama model as
+offline backup) understands every need and decides every problem from the
+live facts, and the RL hands it statistics from past outcomes as advice. The
+RL keeps learning from whatever was decided, and decides instantly by
+itself if no LLM answers in time.
 
 It replaces `reasoning_agent.py` **and** `scheduler_service.py` from
 [Task-Scheduler-Agent](https://github.com/raghulrajg/Task-Scheduler-Agent),
@@ -24,24 +32,49 @@ line. It uses the same MQTT topics and payloads, so the existing
 | Conveyor | Not connected | NG and invalid-read rates watched; Q-learned line control |
 | Human | Gets nothing back | Plan on acceptance, progress on `status`, done report, deadline-risk warning, clear asks when stuck |
 | Memory | None | Everything learned is saved in `knowledge.db` and survives restarts |
-| LLM | Required (Ollama) | Optional; a rule parser always runs and validates locations so a hallucinated place never reaches a robot |
+| LLM | One Ollama call to fill a fixed JSON | Main reasoner for needs, questions and problems (Claude Opus 5.5, Ollama backup), advised by RL; every answer validated; RL and rules take over if it fails or is slow |
 
 ## How it thinks
 
 ```
-need (text) ──► GoalParser ──► Goal ──► Planner ──► Jobs (one per unit)
-                                                     │
-               RobotSkillModel (bandit) ◄── choose robot ──► robots/<id>/<sub>/task
-                         ▲                                         │
-                         └──── learn from every ack / timeout ◄────┘
+need / question (text) ──► LLM + rule parser ──► Goal ──► Planner ──► Jobs (one per unit)
+                                                                       │
+            RobotSkillModel (bandit, instant) ◄── choose robot ──► robots/<id>/<sub>/task
+                      ▲                                                  │
+                      └──────── learn from every ack / timeout ◄─────────┘
                                           │ failure or hang
                                           ▼
-                  RecoveryPolicy (Q-learning): RETRY_SAME | WAIT_RETRY | REASSIGN |
-                  QUARANTINE_REASSIGN | ROUTE_TO_FAIL | ESCALATE (asks the human)
+     situation + RL advice ──► LLM decides ──► validated action ──► applied
+     (RL decides alone if the LLM is down, wrong or slower than 20 s; RL learns from every outcome)
+         RETRY_SAME | WAIT_RETRY | REASSIGN | QUARANTINE_REASSIGN | ROUTE_TO_FAIL | ESCALATE
 
-camera results ──► ConveyorSupervisor (Q-learning): CONTINUE | SLOW_DOWN |
-                   RECALIBRATE_CAMERA | PAUSE_AND_ALERT ──► conveyor/command
+camera results ──► same pattern ──► CONTINUE | SLOW_DOWN | RECALIBRATE_CAMERA | PAUSE_AND_ALERT
 ```
+
+### The LLM: which model and why
+
+| Backend | Model | Role |
+|---|---|---|
+| `claude` | **Claude Opus 5.5** (`claude-opus-5-5`) | Main brain. Strongest reasoning about unusual situations, reliable structured (JSON-schema) answers, and refusal fallback enabled. Runs at low effort so incident decisions come back in seconds. Needs internet and an `ANTHROPIC_API_KEY`. Priced at $4 / $20 per million input / output tokens; a typical decision is around 1-2K tokens. |
+| `ollama` | `qwen3:14b` by default (any Ollama model works) | Offline backup on your own server (172.16.13.90). Takes over automatically if the internet or API is down. Weaker reasoning than Claude. |
+| none | RL + rules | Last fallback, instant, always available. |
+
+Order and models are set in `.env` (`LLM_BACKENDS=claude,ollama`,
+`CLAUDE_MODEL`, `OLLAMA_MODEL`). Robot selection and timeouts deliberately
+stay with the learned skill model, because they happen many times a minute
+and must be instant.
+
+What the LLM does:
+- **Understands the human**: needs in free wording, questions ("why is goal
+  g-1 slow?") answered from live state, and commands. Locations it returns
+  are checked against `fleet.json`.
+- **Decides recoveries**: it sees the incident, the job and goal, whether the
+  product is on the robot, the fleet, the allowed actions, and the RL advice
+  ("RETRY_SAME has expected value 8.4 from 184 past cases; robot_03 succeeds
+  at pick 67 % of the time"). Only allowed actions are accepted.
+- **Decides conveyor actions** every 20 camera results, the same way.
+- Every decision is logged on `cra/decisions` with who decided (`llm:claude`,
+  `llm:ollama` or `rl`) and what RL suggested.
 
 ### The learning parts
 
@@ -52,14 +85,15 @@ camera results ──► ConveyorSupervisor (Q-learning): CONTINUE | SLOW_DOWN |
   starts to degrade, or comes back repaired, is noticed. The same statistics
   give each robot its own timeout, so a frozen robot is caught in seconds
   instead of minutes.
-- **Recovery (Q-learning).** The situation is described as: what happened,
+- **Recovery (Q-learning).** Advises the LLM, learns from its choices, and
+  decides alone when no LLM answers. The situation is described as: what happened,
   which action, attempt number, how reliable the robot has been, whether
   another robot exists, and whether the product is already on the robot. The
   reward is +10 when the step finally succeeds, minus time, minus 2 for each
   failed recovery, minus the fleet capacity lost when a robot is quarantined,
   and minus 6 for asking the human.
-- **Conveyor control (Q-learning).** Every 20 camera results the agent chooses
-  an action. The reward is the NG and invalid rate of the next window minus
+- **Conveyor control (Q-learning).** Same role as recovery. Every 20 camera
+  results an action is chosen. The reward is the NG and invalid rate of the next window minus
   the action's cost. It learns, for example, that many invalid reads means
   recalibrate the camera, while many real NG parts means slow the belt.
 
@@ -73,9 +107,10 @@ camera results ──► ConveyorSupervisor (Q-learning): CONTINUE | SLOW_DOWN |
 - Before any learning, sensible defaults apply: retry or move the work first,
   and ask the human last.
 
-## Results in the simulator
+## Results in the simulator (RL part)
 
-`python3 train.py` trains for 150 simulated shifts on a fleet with a flaky
+These numbers measure the RL alone, because the simulator runs without an
+LLM. `python3 train.py` trains for 150 simulated shifts on a fleet with a flaky
 robot (`robot_03`: 35 % pick failures, 30 % slower), a QC station that
 sometimes hangs (`qc_02`), and a conveyor whose camera drifts or whose speed
 causes defects. It then runs 30 unseen shifts twice, with no knowledge and
@@ -97,9 +132,9 @@ for the real line. Real gains depend on how the real robots fail.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env          # set broker, credentials, Ollama (optional)
+cp .env.example .env          # set broker, ANTHROPIC_API_KEY, Ollama host
 
-python3 -m pytest -q          # 19 tests, no broker needed
+python3 -m pytest -q          # 23 tests, no broker or LLM needed
 python3 train.py              # pre-train in the simulator -> knowledge.db
 python3 -m central_agent.service
 ```
@@ -148,7 +183,8 @@ commands are advisory.
 | File | Role |
 |---|---|
 | `central_agent/brain.py` | `CentralAgent`: the decision loop, transport-agnostic |
-| `central_agent/goal_parser.py` | Need or command from text (LLM optional, rules always) |
+| `central_agent/llm.py` | LLM reasoner: Claude and Ollama backends, schemas, fallback chain |
+| `central_agent/goal_parser.py` | Need, question or command from text (LLM first, rules always) |
 | `central_agent/planner.py` | Goal to jobs, priority and deadline order, ETA |
 | `central_agent/learning.py` | `RobotSkillModel` (bandit) and `QLearner` |
 | `central_agent/situations.py` | Incident to recovery action, rewards, safety rails |
