@@ -8,8 +8,8 @@ needs them, and tells them exactly what to do.
 
 **An LLM is the brain; reinforcement learning is its experience.** RL alone
 only knows situations it was trained on, so it can't be trusted on its own
-in real time. Here the LLM (Claude Opus 5.5, with a local Ollama model as
-offline backup) understands every need and decides every problem from the
+in real time. Here a local LLM (Qwen3 on your own Ollama server, so nothing
+leaves the plant) understands every need and decides every problem from the
 live facts, and the RL hands it statistics from past outcomes as advice. The
 RL keeps learning from whatever was decided, and decides instantly by
 itself if no LLM answers in time.
@@ -32,7 +32,7 @@ line. It uses the same MQTT topics and payloads, so the existing
 | Conveyor | Not connected | NG and invalid-read rates watched; Q-learned line control |
 | Human | Gets nothing back | Plan on acceptance, progress on `status`, done report, deadline-risk warning, clear asks when stuck |
 | Memory | None | Everything learned is saved in `knowledge.db` and survives restarts |
-| LLM | One Ollama call to fill a fixed JSON | Main reasoner for needs, questions and problems (Claude Opus 5.5, Ollama backup), advised by RL; every answer validated; RL and rules take over if it fails or is slow |
+| LLM | One Ollama call to fill a fixed JSON | Main reasoner for needs, questions and problems (local Qwen3 via Ollama), advised by RL; every answer validated; RL and rules take over if it fails or is slow |
 
 ## How it thinks
 
@@ -51,16 +51,35 @@ need / question (text) ──► LLM + rule parser ──► Goal ──► Plan
 camera results ──► same pattern ──► CONTINUE | SLOW_DOWN | RECALIBRATE_CAMERA | PAUSE_AND_ALERT
 ```
 
-### The LLM: which model and why
+### The LLM: local Qwen3 on Ollama
 
-| Backend | Model | Role |
+Everything runs locally through Ollama: no internet, no cloud, no per-call
+cost. The default is **Qwen3 14B** (`qwen3:14b`), which replaces the
+`llama3:8b` the old agent used. Qwen3 is much better at following a JSON
+schema and at multi-step reasoning, which is what this agent needs.
+
+Pick the size that fits the GPU on the Ollama server (sizes are approximate,
+for the default 4-bit builds):
+
+| GPU memory | Model | Notes |
 |---|---|---|
-| `claude` | **Claude Opus 5.5** (`claude-opus-5-5`) | Main brain. Strongest reasoning about unusual situations, reliable structured (JSON-schema) answers, and refusal fallback enabled. Runs at low effort so incident decisions come back in seconds. Needs internet and an `ANTHROPIC_API_KEY`. Priced at $4 / $20 per million input / output tokens; a typical decision is around 1-2K tokens. |
-| `ollama` | `qwen3:14b` by default (any Ollama model works) | Offline backup on your own server (172.16.13.90). Takes over automatically if the internet or API is down. Weaker reasoning than Claude. |
-| none | RL + rules | Last fallback, instant, always available. |
+| 8 GB | `qwen3:8b` | Works, weakest judgement on unusual problems |
+| 12-16 GB | **`qwen3:14b`** (default) | Best balance of quality and speed |
+| 24 GB+ | `qwen3:32b` | Best quality, slower answers |
+| 24 GB+ | `qwen3:30b-a3b` | Near-32B quality, much faster (mixture of experts) |
 
-Order and models are set in `.env` (`LLM_BACKENDS=claude,ollama`,
-`CLAUDE_MODEL`, `OLLAMA_MODEL`). Robot selection and timeouts deliberately
+```bash
+ollama pull qwen3:14b          # on 172.16.13.90
+```
+
+Settings in `.env`: `OLLAMA_HOST`, `OLLAMA_MODEL`, `OLLAMA_THINK` (Qwen3's
+thinking mode: better on hard cases, several times slower; off by default),
+`OLLAMA_KEEP_ALIVE` (keeps the model in memory, so there's no load delay;
+the agent also loads it at start-up), and `LLM_DECISION_TIMEOUT_S`. Set
+`LLM_BACKEND=none` to run on RL and rules only.
+
+If the Ollama server is down or answers too slowly, RL and rules decide
+instantly, so the line keeps running. Robot selection and timeouts deliberately
 stay with the learned skill model, because they happen many times a minute
 and must be instant.
 
@@ -73,8 +92,8 @@ What the LLM does:
   ("RETRY_SAME has expected value 8.4 from 184 past cases; robot_03 succeeds
   at pick 67 % of the time"). Only allowed actions are accepted.
 - **Decides conveyor actions** every 20 camera results, the same way.
-- Every decision is logged on `cra/decisions` with who decided (`llm:claude`,
-  `llm:ollama` or `rl`) and what RL suggested.
+- Every decision is logged on `cra/decisions` with who decided (`llm:ollama`
+  or `rl`) and what RL suggested.
 
 ### The learning parts
 
@@ -132,7 +151,7 @@ for the real line. Real gains depend on how the real robots fail.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env          # set broker, ANTHROPIC_API_KEY, Ollama host
+cp .env.example .env          # set broker and Ollama host/model
 
 python3 -m pytest -q          # 23 tests, no broker or LLM needed
 python3 train.py              # pre-train in the simulator -> knowledge.db
@@ -183,7 +202,7 @@ commands are advisory.
 | File | Role |
 |---|---|
 | `central_agent/brain.py` | `CentralAgent`: the decision loop, transport-agnostic |
-| `central_agent/llm.py` | LLM reasoner: Claude and Ollama backends, schemas, fallback chain |
+| `central_agent/llm.py` | LLM reasoner: local Ollama backend, JSON schemas, validation |
 | `central_agent/goal_parser.py` | Need, question or command from text (LLM first, rules always) |
 | `central_agent/planner.py` | Goal to jobs, priority and deadline order, ETA |
 | `central_agent/learning.py` | `RobotSkillModel` (bandit) and `QLearner` |

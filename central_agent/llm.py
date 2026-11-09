@@ -13,9 +13,9 @@ list, locations must exist. If the LLM is slow, unreachable or invalid, the
 agent falls back to the next backend, and finally to RL and rules, so the
 plant never waits on a model.
 
-Backends (tried in order):
-  ClaudeBackend   Anthropic API, Claude Opus 5.5 (best reasoning; needs internet)
-  OllamaBackend   local model on your own server (works offline)
+Everything runs on your own server through Ollama: no cloud, no internet,
+no per-call cost. Default model: Qwen3 14B (see README for sizing). The
+model is kept loaded in memory so decisions don't pay a cold-start delay.
 """
 
 from __future__ import annotations
@@ -85,48 +85,14 @@ class Backend:
         raise NotImplementedError
 
 
-class ClaudeBackend(Backend):
-    name = "claude"
-
-    def __init__(self, model: str = "claude-opus-5-5"):
-        import anthropic  # optional dependency
-
-        self._anthropic = anthropic
-        self.client = anthropic.Anthropic(max_retries=1)
-        self.model = model
-
-    def _call(self, prompt: str, effort: str, timeout: float, output_config: Dict[str, Any]):
-        # Refusal fallback: if a safety classifier declines, the API re-runs
-        # the request on a fallback model instead of stopping.
-        resp = self.client.with_options(timeout=timeout).beta.messages.create(
-            model=self.model,
-            max_tokens=4000,
-            system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            messages=[{"role": "user", "content": prompt}],
-            output_config=output_config,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        )
-        if resp.stop_reason in ("refusal", "max_tokens"):
-            logger.warning("Claude stopped with %s", resp.stop_reason)
-            return None
-        return next((b.text for b in resp.content if b.type == "text"), None)
-
-    def complete_json(self, prompt, schema, effort, timeout):
-        text = self._call(prompt, effort, timeout,
-                          {"effort": effort, "format": {"type": "json_schema", "schema": schema}})
-        return json.loads(text) if text else None
-
-    def complete_text(self, prompt, effort, timeout):
-        return self._call(prompt, effort, timeout, {"effort": effort})
-
-
 class OllamaBackend(Backend):
     name = "ollama"
 
-    def __init__(self, host: str, port: int, model: str):
+    def __init__(self, host: str, port: int, model: str, think: bool = False, keep_alive: str = "30m"):
         self.url = f"http://{host}:{port}/api/chat"
         self.model = model
+        self.think = think  # Qwen3 thinking mode: better reasoning, slower answers
+        self.keep_alive = keep_alive
 
     def _post(self, body: Dict[str, Any], timeout: float) -> str:
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(),
@@ -136,8 +102,8 @@ class OllamaBackend(Backend):
 
     def complete_json(self, prompt, schema, effort, timeout):
         text = self._post({
-            "model": self.model, "stream": False, "format": schema,
-            "options": {"temperature": 0},
+            "model": self.model, "stream": False, "format": schema, "think": self.think,
+            "keep_alive": self.keep_alive, "options": {"temperature": 0},
             "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                          {"role": "user", "content": prompt + "\n\nAnswer with JSON only."}],
         }, timeout)
@@ -145,23 +111,28 @@ class OllamaBackend(Backend):
 
     def complete_text(self, prompt, effort, timeout):
         return self._post({
-            "model": self.model, "stream": False,
+            "model": self.model, "stream": False, "think": self.think, "keep_alive": self.keep_alive,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                          {"role": "user", "content": prompt}],
         }, timeout)
 
 
 def backends_from_config() -> List[Backend]:
-    out: List[Backend] = []
-    for name in [b.strip() for b in config.LLM_BACKENDS.split(",") if b.strip()]:
+    if config.LLM_BACKEND != "ollama":
+        return []  # "none": RL + rules only
+    return [OllamaBackend(config.OLLAMA_HOST, config.OLLAMA_PORT, config.OLLAMA_MODEL,
+                          think=config.OLLAMA_THINK, keep_alive=config.OLLAMA_KEEP_ALIVE)]
+
+
+def warm_up(backends: List[Backend]):
+    """Load the model into memory at start-up so the first real decision
+    isn't slowed by loading weights."""
+    for b in backends:
         try:
-            if name == "claude":
-                out.append(ClaudeBackend(config.CLAUDE_MODEL))
-            elif name == "ollama":
-                out.append(OllamaBackend(config.OLLAMA_HOST, config.OLLAMA_PORT, config.OLLAMA_MODEL))
-        except Exception as e:  # e.g. anthropic package missing
-            logger.warning("LLM backend %s unavailable: %s", name, e)
-    return out
+            b.complete_text("Reply OK.", "low", 300)
+            logger.info("LLM %s (%s) loaded", b.name, getattr(b, "model", ""))
+        except Exception as e:
+            logger.warning("LLM %s not reachable at start-up: %s (RL + rules will decide until it is)", b.name, e)
 
 
 # --------------------------------------------------------------- reasoner

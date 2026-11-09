@@ -24,7 +24,7 @@ import time
 from . import config
 from .brain import CentralAgent
 from .knowledge import KnowledgeBase
-from .llm import LLMReasoner, backends_from_config
+from .llm import LLMReasoner, backends_from_config, warm_up
 from .world import Fleet
 
 logger = logging.getLogger("central_agent.service")
@@ -47,6 +47,7 @@ class Service:
         self.client = _make_client()
         self.kb = KnowledgeBase(config.KNOWLEDGE_PATH)
         backends = backends_from_config()
+        warm_up(backends)
         reasoner = LLMReasoner(backends) if backends else None
         logger.info("LLM reasoner: %s", ", ".join(b.name for b in backends) or "none (RL + rules only)")
         self.agent = CentralAgent(

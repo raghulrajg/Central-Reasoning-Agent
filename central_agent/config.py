@@ -46,14 +46,13 @@ CONVEYOR_COMMAND_TOPIC = _env("CONVEYOR_COMMAND_TOPIC", "conveyor/command")
 FLEET_PATH = _env("FLEET_PATH", "fleet.json")
 KNOWLEDGE_PATH = _env("KNOWLEDGE_PATH", "knowledge.db")
 
-# --- LLM: the main reasoner. Tried in order; RL + rules if all fail. -------
-# "claude"  Anthropic API (needs ANTHROPIC_API_KEY and internet)
-# "ollama"  local model on your own server (works offline)
-LLM_BACKENDS = _env("LLM_BACKENDS", "claude,ollama")
-CLAUDE_MODEL = _env("CLAUDE_MODEL", "claude-opus-5-5")
+# --- LLM: the main reasoner, local via Ollama. RL + rules if it fails. ------
+LLM_BACKEND = _env("LLM_BACKEND", "ollama")  # "ollama" or "none"
 OLLAMA_HOST = _env("OLLAMA_HOST", "localhost")
 OLLAMA_PORT = int(_env("OLLAMA_PORT", "11434"))
 OLLAMA_MODEL = _env("OLLAMA_MODEL", "qwen3:14b")
+OLLAMA_THINK = _env("OLLAMA_THINK", "false").lower() in ("1", "true", "yes")
+OLLAMA_KEEP_ALIVE = _env("OLLAMA_KEEP_ALIVE", "30m")
 LLM_TIMEOUT_S = float(_env("LLM_TIMEOUT_S", "30"))
 # Max wait for an incident decision before the RL policy decides instead.
 LLM_DECISION_TIMEOUT_S = float(_env("LLM_DECISION_TIMEOUT_S", "20"))
