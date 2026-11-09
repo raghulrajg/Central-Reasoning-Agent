@@ -1,0 +1,16 @@
+[Unit]
+Description=Central Reasoning Agent (goal-driven, RL-based plant orchestrator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/opt/Central-Reasoning-Agent
+EnvironmentFile=/opt/Central-Reasoning-Agent/.env
+ExecStart=/usr/bin/python3 -m central_agent.service
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
