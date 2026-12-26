@@ -69,10 +69,10 @@ class Service:
         try:
             if msg.topic == config.HMI_PROMPT_TOPIC:
                 text = msg.payload.decode("utf-8")
-                try:  # accept {"text": "..."} as well as plain text
-                    obj = json.loads(text)
-                    if isinstance(obj, dict) and "text" in obj:
-                        text = obj["text"]
+                try:  # plain text, {"text": "..."}, or {"prompt": "...", "request_id": "..."}
+                    obj = json.loads(text)  # (the last is what the simulation GUI and the fleet's reasoning agent use)
+                    if isinstance(obj, dict):
+                        text = next((obj[k] for k in ("text", "prompt") if isinstance(obj.get(k), str)), text)
                 except ValueError:
                     pass
                 self.agent.handle_prompt(text)
