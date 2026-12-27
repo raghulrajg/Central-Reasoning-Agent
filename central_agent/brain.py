@@ -34,6 +34,10 @@ from .planner import build_job, estimate_finish, goal_order, needs_more_units
 from .situations import QUARANTINE_S, RecoveryPolicy
 from .world import Fleet
 
+# A robot agent (Task-Scheduler-Agent robot_agent.py) answers every task with "accepted" before it
+# starts, may report "running"/"progress", and ends it with one of these. Only these end a step.
+TERMINAL_STATES = ("done", "failed", "cancelled")
+
 logger = logging.getLogger("central_agent")
 
 CARRIER_ACTIONS = ["navigate", "pick", "navigate", "navigate", "place"]
@@ -142,6 +146,8 @@ class CentralAgent:
 
     # ============================================================== events
     def on_robot_status(self, robot_id: str, subsystem: str, payload: Dict[str, Any]):
+        if payload.get("state") not in TERMINAL_STATES:
+            return  # accepted / running / progress: the robot is still working on it
         with self._lock:
             now = self.clock()
             ref = self.inflight.pop(payload.get("subtask_id"), None)

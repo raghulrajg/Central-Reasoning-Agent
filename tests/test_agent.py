@@ -114,6 +114,26 @@ def test_stale_ack_is_ignored():
     assert agent.metrics["steps_ok"] == 0
 
 
+def test_progress_states_are_not_failures():
+    """The robot agent (Task-Scheduler-Agent robot_agent.py) answers every task with "accepted"
+    before it starts and may report "running"/"progress"; only done/failed/cancelled end a step.
+    Counting "accepted" as a failure re-dispatched the step while the robot was busy with it."""
+    sim = perfect_sim()
+    agent = sim.make_agent()
+    agent.handle_prompt("make 1 ABCD")
+    tasks = [(t, p) for _, t, p in sim.published if t.endswith("/task")]
+    assert tasks, "nothing dispatched"
+    topic, task = tasks[0]
+    robot_id, subsystem = topic.split("/")[-3:-1]
+    for state in ("accepted", "running", "progress"):
+        agent.on_robot_status(robot_id, subsystem, {"subtask_id": task["subtask_id"], "attempt": 1, "state": state})
+    assert agent.metrics["steps_failed"] == 0
+    assert task["subtask_id"] in agent.inflight
+    assert len([1 for _, t, _ in sim.published if t.endswith("/task")]) == len(tasks), "re-dispatched while running"
+    agent.on_robot_status(robot_id, subsystem, {"subtask_id": task["subtask_id"], "attempt": 1, "state": "done", "result": {}})
+    assert agent.metrics["steps_ok"] == 1 and agent.metrics["steps_failed"] == 0
+
+
 def test_hung_robot_is_detected_and_work_recovers():
     profiles = dict(PERFECT)
     profiles["qc_02"] = {"fail": {}, "speed": 1.0, "hang": 1.0}  # never answers
@@ -199,3 +219,19 @@ def test_conveyor_learns_to_recalibrate_drifting_camera():
             elif rng.random() < 0.3:
                 drifting = True  # drift keeps coming back
     assert sup.learner.best("ng0|inv3|flat", sup.learner.actions) == "RECALIBRATE_CAMERA"
+
+
+def test_service_reads_every_prompt_form(monkeypatch, tmp_path):
+    """hmi/user_prompt carries plain text (operator app), {"text": ...}, or {"prompt": ..., "request_id": ...}
+    (simulation GUI, smoke test; the fleet's reasoning agent reads the same). The JSON wrapper must not
+    reach the goal parser as text."""
+    from types import SimpleNamespace
+
+    from central_agent import config, service
+    monkeypatch.setattr(config, "KNOWLEDGE_PATH", str(tmp_path / "knowledge.json"))
+    svc = service.Service()
+    seen = []
+    monkeypatch.setattr(svc.agent, "handle_prompt", seen.append)
+    for payload in (b"make 2 ABCD", b'{"text": "make 2 ABCD"}', b'{"prompt": "make 2 ABCD", "request_id": "r1"}'):
+        svc._on_message(None, None, SimpleNamespace(topic=config.HMI_PROMPT_TOPIC, payload=payload))
+    assert seen == ["make 2 ABCD"] * 3

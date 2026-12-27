@@ -1,0 +1,71 @@
+name: CI
+
+# Static checks and unit tests of the Central Reasoning Agent (its goal parser,
+# planner, learning and the simulated fleet; no broker, no robot, no LLM).
+# A job against the fleet's digital twin is not enabled yet: the agent's plan
+# has no conveyor load/unload steps, so a job cannot pass the twin's conveyor
+# QC station (see GITHUB_ACTIONS_CI_CD.md in the project manual).
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  RUFF_VERSION: "0.16.9"       # pinned: a new ruff release must not change the result on its own
+
+jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install "ruff==${RUFF_VERSION}"
+      - name: Syntax errors and undefined names (ruff E9, F63, F7, F82)
+        run: ruff check --output-format=github --select E9,F63,F7,F82 .
+      - name: Every module compiles
+        run: python -m compileall -q -x '(^|/)\.git/' .
+
+  tests:
+    name: unit tests (Python ${{ matrix.python }})
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Every module imports
+        run: python -c "import central_agent.brain, central_agent.service, central_agent.simulator, central_agent.goal_parser"
+      - name: Unit tests
+        run: python -m pytest -q -rs --junitxml=reports/unit.xml
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-py${{ matrix.python }}
+          path: reports/
+          if-no-files-found: ignore
